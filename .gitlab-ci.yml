@@ -1,0 +1,157 @@
+stages:
+  - validate
+  - plan
+  - provision
+  - deploy
+  - test
+  - cleanup
+
+variables:
+  TF_ROOT: "terraform"
+
+terraform_validate:
+  stage: validate
+  image: hashicorp/terraform:latest
+  script:
+    - cd "$TF_ROOT"
+    - terraform init -input=false
+    - terraform fmt -check
+    - terraform validate
+  artifacts:
+    paths:
+      - $TF_ROOT
+
+terraform_lint:
+  stage: validate
+  image: ghcr.io/terraform-linters/tflint:latest
+  script:
+    - cd "$TF_ROOT"
+    - tflint --init || true
+    - tflint
+
+docker_validate:
+  stage: validate
+  image: docker:latest
+  services: []
+  script:
+    - docker run --rm -v "$CI_PROJECT_DIR":/workdir -w /workdir docker/compose:2.20.2 config -f docker-compose.yml
+
+terraform_plan:
+  stage: plan
+  image: hashicorp/terraform:latest
+  script:
+    - cd "$TF_ROOT"
+    - terraform init -input=false
+    - terraform plan -out=tfplan
+  artifacts:
+    paths:
+      - $TF_ROOT/tfplan
+
+terraform_apply:
+  stage: provision
+  image: hashicorp/terraform:latest
+  when: manual
+  script:
+    - cd "$TF_ROOT"
+    - terraform init -input=false
+    - terraform apply -auto-approve
+    - terraform output -raw instance_public_ip > ../server_ip.txt
+    - terraform output -raw private_key_pem > ../ssh_key.pem
+    - chmod 600 ../ssh_key.pem
+  artifacts:
+    paths:
+      - server_ip.txt
+      - ssh_key.pem
+    expire_in: 1 hour
+
+deploy_directus:
+  stage: deploy
+  image: alpine:latest
+  dependencies:
+    - terraform_apply
+  script:
+    - apk add --no-cache openssh-client bash
+    - mkdir -p ~/.ssh
+    - cp ssh_key.pem ~/.ssh/id_rsa
+    - chmod 600 ~/.ssh/id_rsa
+    - SERVER_IP=$(cat server_ip.txt)
+    - echo "Deploying to $SERVER_IP"
+    - scp -o StrictHostKeyChecking=no docker-compose.yml ubuntu@${SERVER_IP}:/home/ubuntu/docker-compose.yml
+    - |
+      ssh -o StrictHostKeyChecking=no -i ~/.ssh/id_rsa ubuntu@${SERVER_IP} <<'SSH'
+      cat > /home/ubuntu/.env <<'ENV'
+      ADMIN_EMAIL=${ADMIN_EMAIL}
+      ADMIN_PASSWORD=${ADMIN_PASSWORD}
+      DB_PASSWORD=${DB_PASSWORD}
+      DIRECTUS_SECRET=${DIRECTUS_SECRET}
+      ENV
+      sudo docker compose -f /home/ubuntu/docker-compose.yml --env-file /home/ubuntu/.env up -d
+      SSH
+    - |
+      # wait for Directus to respond
+      for i in $(seq 1 30); do
+        status=$(curl -s -o /dev/null -w "%{http_code}" http://$SERVER_IP:8055 || true)
+        echo "http status: $status"
+        if [ "$status" = "200" ]; then exit 0; fi
+        sleep 5
+      done
+      exit 1
+  artifacts:
+    paths:
+      - deploy_log.txt
+    when: always
+
+health_check:
+  stage: test
+  image: curlimages/curl:latest
+  dependencies:
+    - terraform_apply
+    - deploy_directus
+  script:
+    - SERVER_IP=$(cat server_ip.txt)
+    - |
+      curl -f -s -S http://$SERVER_IP:8055/ || (echo "health check failed"; exit 1)
+  artifacts:
+    paths:
+      - health_check.txt
+    when: always
+
+capture_homepage:
+  stage: test
+  image: curlimages/curl:latest
+  dependencies:
+    - terraform_apply
+    - deploy_directus
+  script:
+    - SERVER_IP=$(cat server_ip.txt)
+    - curl -sS http://$SERVER_IP:8055/ -o directus_homepage.html || true
+  artifacts:
+    paths:
+      - directus_homepage.html
+
+generate_report:
+  stage: test
+  image: alpine:latest
+  dependencies:
+    - terraform_apply
+    - deploy_directus
+  script:
+    - SERVER_IP=$(cat server_ip.txt)
+    - echo "# Deployment Report" > deployment_report.md
+    - echo "- Server IP: $SERVER_IP" >> deployment_report.md
+    - echo "- Directus URL: http://$SERVER_IP:8055" >> deployment_report.md
+    - echo "- Pipeline: $CI_PIPELINE_URL" >> deployment_report.md
+  artifacts:
+    paths:
+      - deployment_report.md
+
+terraform_destroy:
+  stage: cleanup
+  image: hashicorp/terraform:latest
+  when: manual
+  dependencies:
+    - terraform_apply
+  script:
+    - cd "$TF_ROOT"
+    - terraform init -input=false
+    - terraform destroy -auto-approve

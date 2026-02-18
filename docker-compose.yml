@@ -1,0 +1,30 @@
+version: "3.8"
+services:
+  db:
+    image: postgres:15-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+      POSTGRES_USER: directus
+      POSTGRES_DB: directus
+    volumes:
+      - db_data:/var/lib/postgresql/data
+
+  directus:
+    image: directus/directus:latest
+    depends_on:
+      - db
+    ports:
+      - "8055:8055"
+    environment:
+      DIRECTUS_DATABASE_HOST: db
+      DIRECTUS_DATABASE_PORT: 5432
+      DIRECTUS_DATABASE_USER: directus
+      DIRECTUS_DATABASE_PASSWORD: ${DB_PASSWORD}
+      DIRECTUS_DATABASE_NAME: directus
+      DIRECTUS_ADMIN_EMAIL: ${ADMIN_EMAIL}
+      DIRECTUS_ADMIN_PASSWORD: ${ADMIN_PASSWORD}
+      DIRECTUS_SECRET: ${DIRECTUS_SECRET}
+
+volumes:
+  db_data:

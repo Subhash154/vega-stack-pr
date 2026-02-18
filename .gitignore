@@ -1,0 +1,7 @@
+terraform/.terraform/
+terraform/*.tfstate*
+terraform/*.tfvars
+.env
+*.pem
+*.key
+directus_homepage.html
